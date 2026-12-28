@@ -254,6 +254,13 @@ func (bc *basicController) Scan(ctx context.Context, artifact *ar.Artifact, opti
 		return errors.Wrap(err, "scan controller: scan")
 	}
 
+	return bc.startScan(ctx, artifact, opts, "tx-start-scan")
+}
+
+// startScan commits the records of a scan before it submits the jobs, as a job may start at once.
+// ctx must not carry a transaction, or the commit waits for the caller.
+// An SBOM is submitted before the commit: the dispatch deletes the old one, and a refused job must bring it back.
+func (bc *basicController) startScan(ctx context.Context, artifact *ar.Artifact, opts *Options, txName string) error {
 	plan, err := bc.planScan(ctx, artifact, opts)
 	if err != nil {
 		if errors.Is(err, errScanSkipped) {
@@ -262,11 +269,52 @@ func (bc *basicController) Scan(ctx context.Context, artifact *ar.Artifact, opti
 		return err
 	}
 
-	pending, err := bc.dispatchScan(ctx, artifact, plan, opts)
-	if err != nil {
+	isSBOM := opts.GetScanType() == v1.ScanTypeSbom
+	var pending *pendingScan
+	dispatch := func(txCtx context.Context) error {
+		pending, err = bc.dispatchScan(txCtx, artifact, plan, opts)
+		if err != nil || !isSBOM {
+			return err
+		}
+		return bc.submitScan(txCtx, pending)
+	}
+	if err := orm.WithTransaction(dispatch)(orm.SetTransactionOpNameToContext(ctx, txName)); err != nil || isSBOM {
 		return err
 	}
-	return bc.submitScan(ctx, pending)
+
+	if err = bc.submitScan(ctx, pending); err != nil && pending.executionID > 0 {
+		bc.undoScan(ctx, pending)
+	}
+	return err
+}
+
+// undoScan deletes the records of a scan jobservice took no job of, so that the last report stays the valid one.
+func (bc *basicController) undoScan(ctx context.Context, pending *pendingScan) {
+	undo := func(ctx context.Context) error {
+		if err := bc.execMgr.Delete(ctx, pending.executionID); err != nil {
+			return err
+		}
+		for _, sub := range pending.submissions {
+			// usually gone already, a failed task deletes its robot account
+			if err := bc.rc.Delete(ctx, sub.robotID); err != nil && !errors.IsNotFoundErr(err) {
+				return err
+			}
+		}
+		for _, uuid := range pending.newReports {
+			// a scan started meanwhile may use the row
+			tasks, err := bc.taskMgr.ListScanTasksByReportUUID(ctx, uuid)
+			if err == nil && len(tasks) == 0 {
+				err = bc.manager.Delete(ctx, uuid)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := orm.WithTransaction(undo)(orm.SetTransactionOpNameToContext(context.WithoutCancel(ctx), "tx-undo-scan")); err != nil {
+		log.G(ctx).Errorf("failed to delete the records of the refused scan, execution %d: %v", pending.executionID, err)
+	}
 }
 
 // planScan resolves the scanner and the artifacts to scan. It only reads. It
@@ -309,8 +357,9 @@ func (bc *basicController) planScan(ctx context.Context, artifact *ar.Artifact, 
 
 // scanSubmission is a scan job with a task record but not yet submitted to jobservice.
 type scanSubmission struct {
-	taskID int64
-	job    *task.Job
+	taskID  int64
+	robotID int64
+	job     *task.Job
 }
 
 // pendingScan is what dispatchScan leaves for submitScan.
@@ -319,6 +368,8 @@ type pendingScan struct {
 	submissions []*scanSubmission
 	launches    int
 	failed      int
+	executionID int64    // 0 if the caller owns the execution
+	newReports  []string // report rows created by this scan
 }
 
 // dispatchScan creates the report placeholders and task records: the only half to run in a transaction.
@@ -370,6 +421,7 @@ func (bc *basicController) dispatchScan(ctx context.Context, artifact *ar.Artifa
 		return nil, errs[0]
 	}
 
+	pending := &pendingScan{artifact: artifact, launches: len(launchScanJobParams)}
 	if opts.ExecutionID == 0 {
 		extraAttrs := map[string]any{
 			artfiactKey: map[string]any{
@@ -399,11 +451,16 @@ func (bc *basicController) dispatchScan(ctx context.Context, artifact *ar.Artifa
 		}
 
 		opts.ExecutionID = executionID
+		pending.executionID = executionID
 	}
 
-	pending := &pendingScan{artifact: artifact, launches: len(launchScanJobParams)}
 	for _, launchScanJobParam := range launchScanJobParams {
 		launchScanJobParam.ExecutionID = opts.ExecutionID
+		for _, rpt := range launchScanJobParam.Reports {
+			if rpt.Status == "" {
+				pending.newReports = append(pending.newReports, rpt.UUID)
+			}
+		}
 
 		// don't launch scan job for the artifact which is not supported by the scanner
 		if !hasCapability(launchScanJobParam.Registration, launchScanJobParam.Artifact) {
@@ -427,7 +484,7 @@ func (bc *basicController) dispatchScan(ctx context.Context, artifact *ar.Artifa
 	return pending, nil
 }
 
-// submitScan submits the jobs dispatchScan prepared; Scan All calls it after the commit.
+// submitScan submits the jobs dispatchScan prepared; startScan decides when.
 func (bc *basicController) submitScan(ctx context.Context, pending *pendingScan) error {
 	for _, sub := range pending.submissions {
 		if err := bc.taskMgr.Submit(ctx, sub.taskID, sub.job); err != nil {
@@ -559,24 +616,7 @@ func (bc *basicController) scanOneForScanAll(artifact *ar.Artifact, executionID 
 		return errors.Wrap(err, "scan controller: scan all")
 	}
 
-	plan, err := bc.planScan(ctx, artifact, opts)
-	if err != nil {
-		if errors.Is(err, errScanSkipped) {
-			return nil
-		}
-		return err
-	}
-
-	var pending *pendingScan
-	dispatch := func(txCtx context.Context) error {
-		pending, err = bc.dispatchScan(txCtx, artifact, plan, opts)
-		return err
-	}
-	if err := orm.WithTransaction(dispatch)(orm.SetTransactionOpNameToContext(ctx, "tx-start-scanall")); err != nil {
-		return err
-	}
-
-	return bc.submitScan(ctx, pending)
+	return bc.startScan(ctx, artifact, opts, "tx-start-scanall")
 }
 
 func (bc *basicController) startScanAll(ctx context.Context, executionID int64) error {
@@ -1115,7 +1155,7 @@ func (bc *basicController) launchScanJob(ctx context.Context, param *launchScanJ
 	if err != nil {
 		return nil, err
 	}
-	return &scanSubmission{taskID: taskID, job: j}, nil
+	return &scanSubmission{taskID: taskID, robotID: robot.ID, job: j}, nil
 }
 
 // listScanTasks returns the tasks of the reports

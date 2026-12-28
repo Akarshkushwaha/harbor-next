@@ -35,15 +35,12 @@ func autoScan(ctx context.Context, a *artifact.Artifact, tags ...string) error {
 		return nil
 	}
 
-	// transaction here to work with the image index
-	return orm.WithTransaction(func(ctx context.Context) error {
-		options := []scan.Option{}
-		if len(tags) > 0 {
-			options = append(options, scan.WithTag(tags[0]), scan.WithFromEvent(true))
-		}
+	options := []scan.Option{}
+	if len(tags) > 0 {
+		options = append(options, scan.WithTag(tags[0]), scan.WithFromEvent(true))
+	}
 
-		return scan.DefaultController.Scan(ctx, a, options...)
-	})(orm.SetTransactionOpNameToContext(ctx, "tx-auto-scan"))
+	return scan.DefaultController.Scan(ctx, a, options...)
 }
 
 func autoGenSBOM(ctx context.Context, a *artifact.Artifact) error {
