@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -83,6 +84,9 @@ type Client interface {
 	PullBlob(repository, digest string) (size int64, blob io.ReadCloser, err error)
 	// PullBlobChunk pulls the specified blob, but by chunked
 	PullBlobChunk(repository, digest string, blobSize, start, end int64) (size int64, blob io.ReadCloser, err error)
+	// PullBlobRange pulls the part of the blob named by the Range header value byteRange. contentRange is the
+	// Content-Range of the answer, empty when the registry ignored the range and sent the whole blob
+	PullBlobRange(repository, digest, byteRange string) (size int64, contentRange string, blob io.ReadCloser, err error)
 	// PushBlob pushes the specified blob
 	PushBlob(repository, digest string, size int64, blob io.Reader) error
 	// PushBlobChunk pushes the specified blob, but by chunked
@@ -410,6 +414,49 @@ func (c *client) PullBlobChunk(repository, digest string, _ int64, start, end in
 	return size, resp.Body, nil
 }
 
+func (c *client) PullBlobRange(repository, digest, byteRange string) (int64, string, io.ReadCloser, error) {
+	req, err := http.NewRequest(http.MethodGet, buildBlobURL(c.url, repository, digest), nil)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Range", byteRange)
+	resp, err := c.do(req)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		return max(resp.ContentLength, 0), "", resp.Body, nil
+	}
+	contentRange := resp.Header.Get("Content-Range")
+	size, err := contentRangeSize(contentRange)
+	// a chunked answer has no Content-Length
+	if err == nil && resp.ContentLength >= 0 && resp.ContentLength != size {
+		err = errors.Errorf("Content-Range %q does not match Content-Length %d", contentRange, resp.ContentLength)
+	}
+	if err != nil {
+		resp.Body.Close()
+		return 0, "", nil, errors.Wrapf(err, "partial content of blob %s", digest)
+	}
+	return size, contentRange, resp.Body, nil
+}
+
+// at most 18 digits, so every number fits an int64
+var contentRangePattern = regexp.MustCompile(`^(?i:bytes) (\d{1,18})-(\d{1,18})/(\d{1,18}|\*)$`)
+
+// contentRangeSize returns the length of the part named by a Content-Range such as "bytes 4-9/10".
+func contentRangeSize(contentRange string) (int64, error) {
+	if m := contentRangePattern.FindStringSubmatch(contentRange); m != nil {
+		first, _ := strconv.ParseInt(m[1], 10, 64)
+		last, _ := strconv.ParseInt(m[2], 10, 64)
+		total, _ := strconv.ParseInt(m[3], 10, 64)
+		if first <= last && (last < total || m[3] == "*") {
+			return last - first + 1, nil
+		}
+	}
+	return 0, errors.Errorf("missing or invalid Content-Range %q", contentRange)
+}
+
 func (c *client) PushBlob(repository, digest string, size int64, blob io.Reader) error {
 	location, _, err := c.initiateBlobUpload(repository)
 	if err != nil {
@@ -694,6 +741,8 @@ func (c *client) do(req *http.Request) (*http.Response, error) {
 			code = errors.NotFoundCode
 		case http.StatusTooManyRequests:
 			code = errors.RateLimitCode
+		case http.StatusRequestedRangeNotSatisfiable:
+			code = errors.RangeNotSatisfiableCode
 		}
 		return nil, errors.New(nil).WithCode(code).
 			WithMessagef("http status code: %d, body: %s", resp.StatusCode, string(body)).
