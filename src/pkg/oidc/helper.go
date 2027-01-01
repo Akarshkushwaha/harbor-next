@@ -109,6 +109,8 @@ func (p *providerHelper) create(ctx context.Context) error {
 	return nil
 }
 
+var oidcSettingFn = config.OIDCSetting
+
 var provider = &providerHelper{}
 
 // Used only when an admin disables OIDC certificate verification.
@@ -161,13 +163,91 @@ func getOauthConf(ctx context.Context) (*oauth2.Config, error) {
 		}
 		scopes = append(scopes, sc)
 	}
+	endpoint := p.Endpoint()
+	endpoint.AuthStyle = preferredAuthStyle(p)
 	return &oauth2.Config{
 		ClientID:     setting.ClientID,
 		ClientSecret: setting.ClientSecret,
 		Scopes:       scopes,
 		RedirectURL:  setting.RedirectURL,
-		Endpoint:     p.Endpoint(),
+		Endpoint:     endpoint,
 	}, nil
+}
+
+// learnedAuthStyle is the client authentication style that worked in the last successful token request.
+type learnedAuthStyle struct {
+	tokenURL string
+	clientID string
+	style    oauth2.AuthStyle
+}
+
+var authStyle atomic.Pointer[learnedAuthStyle]
+
+// requestToken runs a token request with the authentication style that worked last, or else the preferred style
+// in conf, and tries the other style when that may be the reason for the failure.  x/oauth2's auto-detection is
+// not used: it never probes again after a success, so a client switched to the other method at the IdP would
+// fail until a restart, and it returns only the error of the second style, which hides an invalid_grant when
+// the IdP refuses that style.
+func requestToken(conf *oauth2.Config, request func(*oauth2.Config) (*oauth2.Token, error)) (*oauth2.Token, error) {
+	learned := authStyle.Load()
+	known := learned != nil && learned.tokenURL == conf.Endpoint.TokenURL && learned.clientID == conf.ClientID
+	style := conf.Endpoint.AuthStyle
+	if known {
+		style = learned.style
+	}
+	try := func(style oauth2.AuthStyle) (*oauth2.Token, error) {
+		c := *conf
+		c.Endpoint.AuthStyle = style
+		token, err := request(&c)
+		if err == nil {
+			authStyle.Store(&learnedAuthStyle{tokenURL: conf.Endpoint.TokenURL, clientID: conf.ClientID, style: style})
+		}
+		return token, err
+	}
+	token, err := try(style)
+	if err == nil || isTransient(err) || known && !isClientRefused(err) {
+		return token, err
+	}
+	other := oauth2.AuthStyleInParams
+	if style == oauth2.AuthStyleInParams {
+		other = oauth2.AuthStyleInHeader
+	}
+	token, otherErr := try(other)
+	if otherErr != nil && isTokenRejected(err) && !isTransient(otherErr) {
+		return nil, err
+	}
+	return token, otherErr
+}
+
+// isClientRefused reports whether the IdP may not have accepted the client authentication of a token request.
+// Some IdPs answer invalid_request when the client ID is not where they expect it.
+func isClientRefused(err error) bool {
+	var re *oauth2.RetrieveError
+	if !errors.As(err, &re) || isTokenRejected(err) {
+		return false
+	}
+	switch re.ErrorCode {
+	case "invalid_client", "unauthorized_client", "invalid_request":
+		return true
+	}
+	return re.Response != nil && re.Response.StatusCode == http.StatusUnauthorized
+}
+
+// preferredAuthStyle returns the client authentication style to try first.  It is only a preference: discovery
+// lists what the provider claims to support, not what it accepts from Harbor's client.
+func preferredAuthStyle(p *gooidc.Provider) oauth2.AuthStyle {
+	// matches x/oauth2/google
+	if IsGoogleEndpoint(p.Endpoint().AuthURL) {
+		return oauth2.AuthStyleInParams
+	}
+	var claims struct {
+		Methods []string `json:"token_endpoint_auth_methods_supported"`
+	}
+	if err := p.Claims(&claims); err == nil &&
+		slices.Contains(claims.Methods, "client_secret_post") && !slices.Contains(claims.Methods, "client_secret_basic") {
+		return oauth2.AuthStyleInParams
+	}
+	return oauth2.AuthStyleInHeader
 }
 
 // AuthCodeURL returns the URL for OIDC provider's consent page.
@@ -216,7 +296,9 @@ func ExchangeToken(ctx context.Context, code string, pkceCode pkce.Code) (*Token
 	if len(pkceCode) > 0 {
 		opts = append(opts, pkceCode.Verifier())
 	}
-	oauthToken, err := oauth.Exchange(ctx, code, opts...)
+	oauthToken, err := retryTransient(ctx, func() (*oauth2.Token, error) {
+		return requestToken(oauth, func(c *oauth2.Config) (*oauth2.Token, error) { return c.Exchange(ctx, code, opts...) })
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -276,8 +358,7 @@ func refreshToken(ctx context.Context, token *Token) (*Token, error) {
 		return nil, err
 	}
 	cctx := clientCtx(ctx, setting.VerifyCert)
-	ts := oauthCfg.TokenSource(cctx, &token.Token)
-	nt, err := ts.Token()
+	nt, err := requestToken(oauthCfg, func(c *oauth2.Config) (*oauth2.Token, error) { return c.TokenSource(cctx, &token.Token).Token() })
 	if err != nil {
 		return nil, err
 	}
