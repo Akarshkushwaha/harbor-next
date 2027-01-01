@@ -131,13 +131,14 @@ helm registry login 8gears.container-registry.com
 Pull the chart using the OCI reference:
 
 ```bash
-helm pull oci://8gears.container-registry.com/8gcr/charts/harbor-next
+helm pull oci://8gears.container-registry.com/8gcr/charts/harbor
 ```
 
 Decompress the downloaded chart:
 
 ```bash
 tar xzvf harbor-*.tgz
+cd harbor
 ```
 
 ### Edit Values

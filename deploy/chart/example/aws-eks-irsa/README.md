@@ -1,6 +1,6 @@
-# AWS EKS with IRSA — Harbor Next Example
+# AWS EKS with IRSA — 8gcr Example
 
-Deploy Harbor Next on AWS EKS using IAM Roles for Service Accounts (IRSA) for zero-static-credential access to S3 (registry storage) and Aurora PostgreSQL (RDS IAM Auth).
+Deploy 8gcr on AWS EKS using IAM Roles for Service Accounts (IRSA) for zero-static-credential access to S3 (registry storage) and Aurora PostgreSQL (RDS IAM Auth).
 
 ## Architecture
 
@@ -39,7 +39,7 @@ Deploy Harbor Next on AWS EKS using IAM Roles for Service Accounts (IRSA) for ze
 - `helm` >= 3.14
 - `kubectl`
 - `docker` (for push/pull verification)
-- Harbor Next `v2.15.0` or later — RDS IAM Auth is built in.
+- 8gcr `v2.15.0` or later — RDS IAM Auth is built in.
   Public images: `8gears.container-registry.com/8gcr/harbor-{core,jobservice,registry,portal}:v2.15.0`
 
 ## Environment Variables
@@ -56,7 +56,7 @@ All scripts accept these overrides:
 | `DB_CLUSTER_ID` | `harbor-next-aurora` | Aurora cluster identifier |
 | `DB_MASTER_PASSWORD` | (random) | Aurora master password |
 | `CHART_VERSION` | `2.0.0` | Helm chart version |
-| `CHART_REF` | `oci://8gears.container-registry.com/8gcr/charts/harbor-next` | Chart OCI reference |
+| `CHART_REF` | `oci://8gears.container-registry.com/8gcr/charts/harbor` | Chart OCI reference |
 | `KUBECONFIG_PATH` | `~/.kube/<CLUSTER_NAME>.yaml` | Kubeconfig file path |
 
 ## Quick Start
@@ -146,7 +146,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO harbor_iam_u
 ### 7. Deploy Harbor
 
 ```bash
-helm install harbor-next oci://8gears.container-registry.com/8gcr/charts/harbor-next \
+helm install harbor-next oci://8gears.container-registry.com/8gcr/charts/harbor \
   --version 2.0.0 -n harbor --create-namespace \
   -f values-aws-irsa.yaml \
   --set database.host=<AURORA_ENDPOINT> \

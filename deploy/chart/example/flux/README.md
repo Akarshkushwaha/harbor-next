@@ -1,6 +1,6 @@
 # FluxCD (GitOps)
 
-End-to-end Flux setup for the `harbor-next` chart: `GitRepository` source,
+End-to-end Flux setup for the `harbor` chart: `GitRepository` source,
 `HelmRelease` with drift detection, and the secret-pinning values that make
 rendering **byte-for-byte deterministic** — the property GitOps engines
 need to avoid perpetual drift and surprise rollouts.
@@ -34,7 +34,7 @@ enforces this — `task helm:gitops-determinism`).
 | `core.tokenSecretName` | `harbor-token-cert` (`tls.key`, `tls.crt`) | core (registry token signing) |
 | `registry.existingSecret` | `harbor-registry-identity` (`REGISTRY_HTTP_SECRET`) | registry |
 | `registry.credentials.existingSecret` | `harbor-registry-credentials` (`REGISTRY_CREDENTIAL_PASSWORD` + `REGISTRY_HTPASSWD`) | core/jobservice ↔ registry |
-| `jobservice.existingSecret` | `harbor-jobservice-identity` (`JOBSERVICE_SECRET`) | jobservice |
+| `jobservice.existingSecret` | `harbor-jobservice-identity` (`JOBSERVICE_SECRET`) | jobservice, registry (GC deletes) |
 | `database.existingSecret` | `harbor-database` (`POSTGRESQL_PASSWORD`) | core/jobservice/exporter |
 | `ingress.autoGenCert: false` + `ingress.tls` | `harbor-tls` (cert-manager) | ingress |
 

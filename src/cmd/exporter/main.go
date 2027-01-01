@@ -15,6 +15,7 @@
 package main
 
 import (
+	"errors"
 	"math"
 	"net/http"
 	"os"
@@ -72,11 +73,13 @@ func main() {
 		},
 	})
 
-	exporter.InitBackendWorker(&exporter.RedisPoolConfig{
+	if err := exporter.InitBackendWorker(&exporter.RedisPoolConfig{
 		URL:               viper.GetString("redis.url"),
 		Namespace:         viper.GetString("redis.namespace"),
 		IdleTimeoutSecond: viper.GetInt("redis.timeout"),
-	})
+	}); err != nil {
+		log.Fatalf("failed to initialize job service backend worker: %v", err)
+	}
 
 	exporterOpt := &exporter.Opt{
 		Port:                   viper.GetInt("exporter.port"),
@@ -105,7 +108,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		if err := harborExporter.ListenAndServe(); err != nil {
+		if err := harborExporter.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()

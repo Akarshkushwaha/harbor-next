@@ -46,6 +46,8 @@ var (
 // It reads the env variable REGISTRY_HTTP_CLIENT_TIMEOUT (in minutes). When the env
 // is empty, invalid or non-positive, the default value (30 minutes) is used.
 // The value is read once and cached for the lifetime of the process.
+// For a blob pulled from a registry it ends with the response headers, the body has an idle timeout.
+// PullBlobChunk of the registry client is the exception: there it still covers the whole response, body included.
 func RegistryHTTPClientTimeout() time.Duration {
 	registryHTTPClientTimeoutOnce.Do(func() {
 		minutes := int64(defaultRegistryHTTPClientTimeoutMinutes)
@@ -127,15 +129,6 @@ func GetPortalURL() string {
 	url := os.Getenv("PORTAL_URL")
 	if len(url) == 0 {
 		return common.DefaultPortalURL
-	}
-	return url
-}
-
-// GetRegistryCtlURL returns the URL of registryctl
-func GetRegistryCtlURL() string {
-	url := os.Getenv("REGISTRY_CONTROLLER_URL")
-	if len(url) == 0 {
-		return common.DefaultRegistryCtlURL
 	}
 	return url
 }
@@ -283,9 +276,11 @@ func TrivyAdapterURL() string {
 // Metric returns the overall metric settings
 func Metric() *models.Metric {
 	return &models.Metric{
-		Enabled: DefaultMgr().Get(backgroundCtx, common.MetricEnable).GetBool(),
-		Port:    DefaultMgr().Get(backgroundCtx, common.MetricPort).GetInt(),
-		Path:    DefaultMgr().Get(backgroundCtx, common.MetricPath).GetString(),
+		Enabled:           DefaultMgr().Get(backgroundCtx, common.MetricEnable).GetBool(),
+		Port:              DefaultMgr().Get(backgroundCtx, common.MetricPort).GetInt(),
+		Path:              DefaultMgr().Get(backgroundCtx, common.MetricPath).GetString(),
+		ExporterEnabled:   DefaultMgr().Get(backgroundCtx, common.MetricExporterEnable).GetBool(),
+		ExporterCacheTime: int64(DefaultMgr().Get(backgroundCtx, common.MetricExporterCacheTime).GetInt()),
 	}
 }
 

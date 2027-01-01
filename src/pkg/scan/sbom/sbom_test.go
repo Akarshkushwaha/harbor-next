@@ -17,6 +17,7 @@ import (
 	accessoryModel "github.com/goharbor/harbor/src/pkg/accessory/model"
 	basemodel "github.com/goharbor/harbor/src/pkg/accessory/model/base"
 	art "github.com/goharbor/harbor/src/pkg/artifact"
+	scanModel "github.com/goharbor/harbor/src/pkg/scan/dao/scan"
 	sbomModel "github.com/goharbor/harbor/src/pkg/scan/sbom/model"
 	htesting "github.com/goharbor/harbor/src/testing"
 	artifactTest "github.com/goharbor/harbor/src/testing/controller/artifact"
@@ -140,7 +141,7 @@ type SBOMTestSuite struct {
 	scannerController *scannerTest.Controller
 }
 
-func (suite *SBOMTestSuite) SetupSuite() {
+func (suite *SBOMTestSuite) SetupTest() {
 	suite.sbomManager = &sbomTest.Manager{}
 	suite.taskMgr = &taskTest.Manager{}
 	suite.artifactCtl = &artifactTest.Controller{}
@@ -154,9 +155,6 @@ func (suite *SBOMTestSuite) SetupSuite() {
 		ArtifactControllerFunc: func() artifact.Controller { return suite.artifactCtl },
 		ScanControllerFunc:     func() sc.Controller { return suite.scanController },
 		ScannerControllerFunc:  func() scanner.Controller { return suite.scannerController },
-		cloneCtx: func(ctx context.Context) context.Context {
-			return ctx
-		},
 	}
 
 	suite.artifact = &artifact.Artifact{Artifact: art.Artifact{ID: 1}}
@@ -216,16 +214,18 @@ func (suite *SBOMTestSuite) TestMakeReportPlaceHolder() {
 			},
 		},
 	}
-	mock.OnAnything(suite.sbomManager, "GetBy").Return([]*sbomModel.Report{{UUID: "uuid"}}, nil).Once()
-	mock.OnAnything(suite.sbomManager, "Create").Return("uuid", nil).Once()
-	mock.OnAnything(suite.sbomManager, "Delete").Return(nil).Once()
+	mock.OnAnything(suite.sbomManager, "GetBy").Return([]*sbomModel.Report{{UUID: "uuid", MimeType: v1.MimeTypeSBOMReport}}, nil).Once()
+	mock.OnAnything(suite.sbomManager, "Update").Return(nil).Once()
 	mock.OnAnything(suite.taskMgr, "ListScanTasksByReportUUID").Return([]*task.Task{{Status: "Success"}}, nil)
 	mock.OnAnything(suite.taskMgr, "IsTaskFinished").Return(true).Once()
 	mock.OnAnything(suite.artifactCtl, "Get").Return(art, nil)
 	mock.OnAnything(suite.artifactCtl, "Delete").Return(nil)
 	rps, err := suite.handler.MakePlaceHolder(ctx, art, r)
 	require.NoError(suite.T(), err)
-	suite.Equal(1, len(rps))
+	suite.Require().Equal(1, len(rps))
+	suite.Equal("uuid", rps[0].UUID, "the existing report must be reused")
+	suite.NotEmpty(rps[0].Status, "an existing report must not count as a new row")
+	suite.artifactCtl.AssertNotCalled(suite.T(), "Delete", mock.Anything, mock.Anything)
 }
 
 func (suite *SBOMTestSuite) TestGetSBOMSummary() {
@@ -266,49 +266,35 @@ func (suite *SBOMTestSuite) TestGetReportPlaceHolder() {
 type dummyAccessory struct {
 	accessoryModel.AccessoryData
 }
-func (d *dummyAccessory) GetData() accessoryModel.AccessoryData { return d.AccessoryData }
-func (d *dummyAccessory) Kind() string { return "" }
-func (d *dummyAccessory) IsSoft() bool { return false }
-func (d *dummyAccessory) IsHard() bool { return false }
-func (d *dummyAccessory) Display() bool { return false }
 
-func (suite *SBOMTestSuite) Test_deleteSBOMAccessory() {
-	suite.artifactCtl = &artifactTest.Controller{}
-	
+func (d *dummyAccessory) GetData() accessoryModel.AccessoryData { return d.AccessoryData }
+func (d *dummyAccessory) Kind() string                          { return "" }
+func (d *dummyAccessory) IsSoft() bool                          { return false }
+func (d *dummyAccessory) IsHard() bool                          { return false }
+func (d *dummyAccessory) Display() bool                         { return false }
+
+func (suite *SBOMTestSuite) TestOldResultKeepsExternalSBOM() {
 	artID := int64(1)
-	
+
 	accHarbor := &dummyAccessory{accessoryModel.AccessoryData{Type: accessoryModel.TypeHarborSBOM, ArtifactID: 2}}
 	accExternal := &dummyAccessory{accessoryModel.AccessoryData{Type: accessoryModel.TypeExternalSPDX, ArtifactID: 3}}
-
-	testArt := &artifact.Artifact{
-		Artifact: art.Artifact{
-			ID: artID,
-		},
+	subject := &artifact.Artifact{
+		Artifact:    art.Artifact{ID: artID},
 		Accessories: []accessoryModel.Accessory{accHarbor, accExternal},
 	}
-	
-	suite.artifactCtl.On("Get", mock.Anything, artID, mock.Anything).Return(testArt, nil).Once()
-	suite.artifactCtl.On("Delete", mock.Anything, int64(2)).Return(nil).Once()
-	// artifactCtl.Delete should NOT be called for int64(3)
 
-	err := suite.handler.deleteSBOMAccessory(context.Background(), artID)
-	suite.Nil(err)
-	suite.artifactCtl.AssertExpectations(suite.T())
+	mock.OnAnything(suite.sbomManager, "List").Return([]*sbomModel.Report{{UUID: "old-report"}}, nil).Once()
+	mock.OnAnything(suite.artifactCtl, "Get").Return(subject, nil).Once()
+	mock.OnAnything(suite.sbomManager, "ClearReportData").Return(nil).Once()
+	mock.OnAnything(suite.artifactCtl, "Delete").Return(nil).Once()
 
-	// Test Get Error
-	suite.artifactCtl = &artifactTest.Controller{}
-	suite.artifactCtl.On("Get", mock.Anything, artID, mock.Anything).Return(nil, fmt.Errorf("get err")).Once()
-	err = suite.handler.deleteSBOMAccessory(context.Background(), artID)
-	suite.Equal("get err", err.Error())
-	suite.artifactCtl.AssertExpectations(suite.T())
+	cleanup, err := suite.handler.OldResult(context.Background(), &artifact.Artifact{Artifact: art.Artifact{ID: artID}}, []*scanModel.Report{{UUID: "new-report"}})
+	suite.Require().NoError(err)
+	suite.Require().NoError(cleanup(context.Background()))
 
-	// Test Delete Error
-	suite.artifactCtl = &artifactTest.Controller{}
-	suite.artifactCtl.On("Get", mock.Anything, artID, mock.Anything).Return(testArt, nil).Once()
-	suite.artifactCtl.On("Delete", mock.Anything, int64(2)).Return(fmt.Errorf("delete err")).Once()
-	err = suite.handler.deleteSBOMAccessory(context.Background(), artID)
-	suite.Equal("delete err", err.Error())
 	suite.artifactCtl.AssertExpectations(suite.T())
+	suite.artifactCtl.AssertNotCalled(suite.T(), "Delete", mock.Anything, int64(3))
+	suite.sbomManager.AssertExpectations(suite.T())
 }
 
 func TestExampleTestSuite(t *testing.T) {

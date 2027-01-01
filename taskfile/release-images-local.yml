@@ -1,7 +1,7 @@
 version: '3'
 
 vars:
-  PATCHES_CLONE_URL: '{{.PATCHES_CLONE_URL | default "git@github.com:container-registry/8gcr.git"}}'
+  PATCHES_CLONE_URL: '{{.PATCHES_CLONE_URL | default "git@github.com:container-registry/8gcr-ee.git"}}'
   LOCAL_REGISTRY_ADDRESS: '{{.LOCAL_REGISTRY_ADDRESS | default "8gears.container-registry.com"}}'
   LOCAL_REGISTRY_PROJECT: '{{.LOCAL_REGISTRY_PROJECT | default "8gcr-pr"}}'
   LOCAL_PLATFORMS: '{{.LOCAL_PLATFORMS | default "linux/amd64,linux/arm64"}}'
@@ -11,6 +11,10 @@ tasks:
     desc: "Build and push unsigned local release images, then verify both architectures"
     requires:
       vars: [RELEASE_VERSION, IMAGE_TAG]
+    vars:
+      # Base commit captured before apply-patches; jj-first since git HEAD is wrong in non-default jj workspaces.
+      BASE_GIT_COMMIT:
+        sh: jj log -r @- --no-graph -T 'commit_id.short(8)' 2>/dev/null || git rev-parse --short=8 HEAD || echo "unknown"
     preconditions:
       - sh: command -v task >/dev/null 2>&1
         msg: "Task is required"
@@ -28,6 +32,7 @@ tasks:
         task image:all-images
         RELEASE_VERSION="{{.RELEASE_VERSION}}"
         IMAGE_TAG="{{.IMAGE_TAG}}"
+        BASE_GIT_COMMIT="{{.BASE_GIT_COMMIT}}"
         REGISTRY_ADDRESS="{{.LOCAL_REGISTRY_ADDRESS}}"
         REGISTRY_PROJECT="{{.LOCAL_REGISTRY_PROJECT}}"
         PLATFORMS="{{.LOCAL_PLATFORMS}}"
